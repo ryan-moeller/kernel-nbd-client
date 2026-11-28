@@ -593,9 +593,14 @@ nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 
 			d = nbd_write_mbufs(bp, tls, limit, &offset);
 			if (__predict_false(d == NULL)) {
-				m_free(m);
+				m_freem(m);
 				counter_u64_add(g_nbd_enomems, 1);
-				nbd_conn_drop_inflight(nc, bp, ENOMEM);
+				/* We can survive if nothing has been sent. */
+				if (prev_offset == 0)
+					nbd_conn_drop_inflight(nc, bp, ENOMEM);
+				else
+					nbd_conn_degrade_state(nc,
+					    NBD_CONN_HARD_DISCONNECTING);
 				return;
 			}
 			if (m == NULL)
