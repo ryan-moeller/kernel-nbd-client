@@ -944,7 +944,8 @@ nbd_conn_recv(struct nbd_conn *nc)
 		/* Perform the read in batches to limit the memory usage. */
 		while (resid > 0) {
 			/* TODO: this could be tunable, needs profiling */
-			size_t limit = nc->nc_socket->so_rcv.sb_hiwat;
+			size_t limit = MAX(nc->nc_socket->so_rcv.sb_hiwat,
+			    PAGE_SIZE);
 			size_t len = resid;
 
 			if (len > limit) {
