@@ -757,6 +757,19 @@ nbd_conn_remove_inflight(struct nbd_conn *nc, uint64_t cookie)
 	return (bp);
 }
 
+/* TODO: upstream something like this to FreeBSD? */
+static inline bool
+sbeof(struct sockbuf *sb)
+{
+	if ((sb->sb_state & SBS_CANTRCVMORE) == 0)
+		return (false);
+	/* Received TLS records may still be waiting for decryption. */
+	if ((sb->sb_flags & SB_TLS_RX) != 0 &&
+	    (sb->sb_tlscc != 0 || sb->sb_tlsdcc != 0))
+		return (false);
+	return (true);
+}
+
 static int
 nbd_conn_recv_mbufs(struct nbd_conn *nc, size_t len, struct mbuf **mp)
 {
@@ -783,6 +796,15 @@ nbd_conn_recv_mbufs(struct nbd_conn *nc, size_t len, struct mbuf **mp)
 			available = sbavail(&so->so_rcv);
 			if (available >= len)
 				break;
+			if (__predict_false(sbeof(&so->so_rcv))) {
+				SOCK_RECVBUF_UNLOCK(so);
+				G_NBD_LOG(G_NBD_WARN,
+				    "%s connection closed by server", __func__);
+				nbd_conn_degrade_state(nc,
+				    NBD_CONN_HARD_DISCONNECTING);
+				m_freem(m);
+				return (EIO);
+			}
 			/*
 			 * XXX: We may have to receive with sbavail() < len if
 			 * mb efficiency is very bad.  For example, GCE images
@@ -1321,7 +1343,7 @@ nbd_conn_soupcall_rcv(struct socket *so, void *arg, int waitflag __unused)
 {
 	struct nbd_conn *nc = arg;
 
-	if (soreadabledata(so))
+	if (soreadable(so))
 		cv_signal(&nc->nc_receive_cv);
 	/*
 	 * XXX: We may have to signal with sbavail() < lowat if mb efficiency is
