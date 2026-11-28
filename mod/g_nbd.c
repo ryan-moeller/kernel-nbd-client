@@ -262,6 +262,12 @@ bio_queue_insert_tail(struct bio_queue *queue, struct bio *bp)
 }
 
 static inline void
+bio_queue_insert_head(struct bio_queue *queue, struct bio *bp)
+{
+	TAILQ_INSERT_HEAD(queue, bp, bio_queue);
+}
+
+static inline void
 bio_queue_remove(struct bio_queue *queue, struct bio *bp)
 {
 	TAILQ_REMOVE(queue, bp, bio_queue);
@@ -360,14 +366,16 @@ nbd_conn_degrade_state(struct nbd_conn *nc, enum nbd_conn_state state)
 }
 
 static inline bool
-nbd_conn_send_ok(struct nbd_conn *nc, struct bio *bp)
+nbd_conn_send_ok(struct nbd_conn *nc, struct bio *bp, bool partial)
 {
 	struct socket *so = nc->nc_socket;
+	enum nbd_conn_state state = atomic_load_int(&nc->nc_state);
 
-	if (__predict_false(atomic_load_int(&nc->nc_state) !=
-	    NBD_CONN_CONNECTED)) {
+	/* A partially sent request must be finished before NBD_CMD_DISC. */
+	if (__predict_false(state != NBD_CONN_CONNECTED &&
+	    !(partial && state == NBD_CONN_SOFT_DISCONNECTING))) {
 		CTR5(KTR_NBD, "%s nc=%p bp=%p nc_state=%s (%d)", __func__, nc,
-		    bp, nbd_conn_state_str(nc->nc_state), nc->nc_state);
+		    bp, nbd_conn_state_str(state), state);
 		return (false);
 	}
 	if (__predict_false(so->so_error != 0)) {
@@ -546,13 +554,26 @@ nbd_conn_deliver_inflight(struct nbd_conn *nc, struct bio *bp, int error)
 	nbd_inflight_deliver(bp, error);
 }
 
+static inline void
+nbd_conn_requeue_inflight(struct nbd_conn *nc, struct bio *bp)
+{
+	struct g_nbd_softc *sc = nc->nc_softc;
+
+	nbd_conn_remove_inflight_specific(nc, bp);
+	nbd_inflight_set_cookie(bp, QUEUE_COOKIE);
+	mtx_lock(&sc->sc_queue_mtx);
+	bio_queue_insert_head(&sc->sc_queue, bp);
+	mtx_unlock(&sc->sc_queue_mtx);
+	wakeup(&sc->sc_queue);
+}
+
 static void
 nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 {
 	struct socket *so = nc->nc_socket;
 	struct nbd_request *req;
 	struct mbuf *m;
-	size_t offset, resid;
+	size_t offset, prev_offset, resid;
 	long needed, wanted; /* must be signed */
 	uint16_t flags = 0; /* no command flags supported currently */
 	int16_t cmd = bio_to_nbd_cmd(bp);
@@ -584,13 +605,13 @@ nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 	needed = resid = sizeof(*req);
 	if (cmd == NBD_CMD_WRITE)
 		resid += bp->bio_length;
-	offset = 0;
+	offset = prev_offset = 0;
 	do {
 		if (cmd == NBD_CMD_WRITE) {
 			size_t limit = so->so_snd.sb_hiwat - needed;
-			size_t prev_offset = offset;
 			struct mbuf *d;
 
+			prev_offset = offset;
 			d = nbd_write_mbufs(bp, tls, limit, &offset);
 			if (__predict_false(d == NULL)) {
 				m_freem(m);
@@ -614,25 +635,20 @@ nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 		MPASS(needed == m_length(m, NULL));
 		SOCK_SENDBUF_LOCK(so);
 		for (;;) {
-			if (__predict_false(!nbd_conn_send_ok(nc, bp))) {
+			if (__predict_false(!nbd_conn_send_ok(nc, bp,
+			    prev_offset > 0))) {
 				SOCK_SENDBUF_UNLOCK(so);
 				G_NBD_LOGREQ(G_NBD_INFO, bp, "%s disconnecting",
 				    __func__);
-				/*
-				 * XXX: We shouldn't degrade here if we are soft
-				 * disconnecting, otherwise we can cause
-				 * in-flight bios with replies waiting in the
-				 * receive buffer to deliver errors.  So, this
-				 * is an open-coded variation of
-				 * nbd_conn_degrade_state() to only degrade if
-				 * we are in the connected state, meaning there
-				 * was some hard error.
-				 */
-				atomic_cmpset_int(&nc->nc_state,
-				    NBD_CONN_CONNECTED,
-				    NBD_CONN_HARD_DISCONNECTING);
 				m_freem(m);
-				nbd_conn_deliver_inflight(nc, bp, EIO);
+				/* We can survive if nothing has been sent. */
+				if (prev_offset == 0 &&
+				    atomic_load_int(&nc->nc_state) ==
+				    NBD_CONN_SOFT_DISCONNECTING)
+					nbd_conn_requeue_inflight(nc, bp);
+				else
+					nbd_conn_degrade_state(nc,
+					    NBD_CONN_HARD_DISCONNECTING);
 				return;
 			}
 			if (sbspace(&so->so_snd) >= needed)
@@ -657,7 +673,6 @@ nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 			nbd_conn_degrade_state(nc, NBD_CONN_HARD_DISCONNECTING);
 			if (error == ENOMEM)
 				counter_u64_add(g_nbd_enomems, 1);
-			nbd_conn_deliver_inflight(nc, bp, error);
 			return;
 		}
 		resid -= needed;
