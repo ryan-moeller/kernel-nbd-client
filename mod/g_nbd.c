@@ -1180,6 +1180,14 @@ g_nbd_remove_conn(struct g_nbd_softc *sc, struct nbd_conn *nc)
 	g_free(nc);
 }
 
+static inline void
+g_nbd_wakeup_senders(struct g_nbd_softc *sc)
+{
+	mtx_lock(&sc->sc_queue_mtx);
+	wakeup(&sc->sc_queue);
+	mtx_unlock(&sc->sc_queue_mtx);
+}
+
 static void
 nbd_conn_sender(void *arg)
 {
@@ -1195,8 +1203,7 @@ nbd_conn_sender(void *arg)
 	sched_prio(curthread, PRIBIO);
 	thread_unlock(curthread);
 
-	while (__predict_true(atomic_load_int(&nc->nc_state)
-	    == NBD_CONN_CONNECTED)) {
+	for (;;) {
 		/*
 		 * TODO: we're taking work before we know whether we will be
 		 * able to complete it (due to lack of buffer space).  There
@@ -1205,6 +1212,11 @@ nbd_conn_sender(void *arg)
 		 * Issue is we only wakeup one thread.
 		 */
 		mtx_lock(&sc->sc_queue_mtx);
+		if (__predict_false(atomic_load_int(&nc->nc_state) !=
+		    NBD_CONN_CONNECTED)) {
+			mtx_unlock(&sc->sc_queue_mtx);
+			break;
+		}
 		bp = bio_queue_takefirst(&sc->sc_queue);
 		if (bp == NULL) {
 			mtx_sleep(&sc->sc_queue, &sc->sc_queue_mtx,
@@ -1252,7 +1264,9 @@ nbd_conn_sender(void *arg)
 		soshutdown(so, SHUT_RDWR);
 		notify = true;
 	}
+	SOCK_RECVBUF_LOCK(so);
 	cv_signal(&nc->nc_receive_cv);
+	SOCK_RECVBUF_UNLOCK(so);
 	sema_wait(&nc->nc_receiver_done);
 	nbd_conn_drain_inflight(nc);
 	nbd_conn_close(nc);
@@ -1284,8 +1298,10 @@ nbd_conn_receiver(void *arg)
 		nbd_conn_recv(nc);
 	atomic_store_int(&nc->nc_state, NBD_CONN_HARD_DISCONNECTING);
 	soshutdown(so, SHUT_WR);
+	SOCK_SENDBUF_LOCK(so);
 	cv_signal(&nc->nc_send_cv);
-	wakeup(&sc->sc_queue);
+	SOCK_SENDBUF_UNLOCK(so);
+	g_nbd_wakeup_senders(sc);
 	sema_post(&nc->nc_receiver_done);
 	kthread_exit();
 }
@@ -1803,7 +1819,7 @@ g_nbd_ctl_scale(struct gctl_req *req, struct g_class *mp)
 				break;
 		}
 		sx_xunlock(&sc->sc_conns_lock);
-		wakeup(&sc->sc_queue);
+		g_nbd_wakeup_senders(sc);
 		/* The sender threads will take care of the cleanup. */
 		return;
 	}
@@ -1881,7 +1897,7 @@ g_nbd_destroy(struct g_nbd_softc *sc)
 	sc->sc_nconns = 0;
 	SLIST_FOREACH(nc, &sc->sc_connections, nc_connections)
 		nbd_conn_degrade_state(nc, NBD_CONN_SOFT_DISCONNECTING);
-	wakeup(&sc->sc_queue);
+	g_nbd_wakeup_senders(sc);
 	while (sc->sc_nactive > 0)
 		sx_sleep(&sc->sc_nactive, &sc->sc_conns_lock, PRIBIO,
 		    "gnbd:destroy", 0);
