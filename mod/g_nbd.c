@@ -540,7 +540,7 @@ nbd_write_mbufs(struct bio *bp, bool tls, size_t limit, size_t *offset)
 }
 
 static inline void
-nbd_conn_drop_inflight(struct nbd_conn *nc, struct bio *bp, int error)
+nbd_conn_deliver_inflight(struct nbd_conn *nc, struct bio *bp, int error)
 {
 	nbd_conn_remove_inflight_specific(nc, bp);
 	nbd_inflight_deliver(bp, error);
@@ -566,7 +566,7 @@ nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 	m = nbd_request_mbuf(tls, &req);
 	if (__predict_false(m == NULL)) {
 		counter_u64_add(g_nbd_enomems, 1);
-		nbd_conn_drop_inflight(nc, bp, ENOMEM);
+		nbd_conn_deliver_inflight(nc, bp, ENOMEM);
 		return;
 	}
 	req->magic = htobe32(NBD_REQUEST_MAGIC);
@@ -597,7 +597,8 @@ nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 				counter_u64_add(g_nbd_enomems, 1);
 				/* We can survive if nothing has been sent. */
 				if (prev_offset == 0)
-					nbd_conn_drop_inflight(nc, bp, ENOMEM);
+					nbd_conn_deliver_inflight(nc, bp,
+					    ENOMEM);
 				else
 					nbd_conn_degrade_state(nc,
 					    NBD_CONN_HARD_DISCONNECTING);
@@ -631,7 +632,7 @@ nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 				    NBD_CONN_CONNECTED,
 				    NBD_CONN_HARD_DISCONNECTING);
 				m_freem(m);
-				nbd_conn_drop_inflight(nc, bp, EIO);
+				nbd_conn_deliver_inflight(nc, bp, EIO);
 				return;
 			}
 			if (sbspace(&so->so_snd) >= needed)
@@ -656,7 +657,7 @@ nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 			nbd_conn_degrade_state(nc, NBD_CONN_HARD_DISCONNECTING);
 			if (error == ENOMEM)
 				counter_u64_add(g_nbd_enomems, 1);
-			nbd_conn_drop_inflight(nc, bp, error);
+			nbd_conn_deliver_inflight(nc, bp, error);
 			return;
 		}
 		resid -= needed;
@@ -733,27 +734,17 @@ nbd_conn_recv_ok(struct nbd_conn *nc)
 }
 
 static struct bio *
-nbd_conn_remove_inflight(struct nbd_conn *nc, uint64_t cookie)
+nbd_conn_find_inflight(struct nbd_conn *nc, uint64_t cookie)
 {
 	struct bio *bp;
 
 	CTR3(KTR_NBD, "%s nc=%p cookie=%lu", __func__, nc, cookie);
 	mtx_lock(&nc->nc_inflight_mtx);
 	TAILQ_FOREACH(bp, &nc->nc_inflight, bio_queue) {
-		if (nbd_inflight_get_cookie(bp) == cookie) {
-			bio_queue_remove(&nc->nc_inflight, bp);
+		if (nbd_inflight_get_cookie(bp) == cookie)
 			break;
-		}
 	}
 	mtx_unlock(&nc->nc_inflight_mtx);
-	if (__predict_false(bp != NULL &&
-	    atomic_load_bool(&nc->nc_softc->sc_flushing))) {
-		switch (bp->bio_cmd) {
-		case BIO_DELETE:
-		case BIO_WRITE:
-			wakeup_one(&bp->bio_driver1);
-		}
-	}
 	return (bp);
 }
 
@@ -920,7 +911,7 @@ nbd_conn_recv(struct nbd_conn *nc)
 		return;
 	}
 	/* TODO: structured replies can have multiple replies per cookie */
-	bp = nbd_conn_remove_inflight(nc, reply.cookie);
+	bp = nbd_conn_find_inflight(nc, reply.cookie);
 	if (__predict_false(bp == NULL)) {
 		G_NBD_LOG(G_NBD_ERROR,
 		    "%s did not find inflight bio for cookie %lu", __func__,
@@ -933,7 +924,8 @@ nbd_conn_recv(struct nbd_conn *nc)
 		    "%s received reply with error (%d)", __func__, reply.error);
 		if (reply.error == NBD_ESHUTDOWN)
 			nbd_conn_degrade_state(nc, NBD_CONN_SOFT_DISCONNECTING);
-		nbd_inflight_deliver(bp, nbd_error_to_errno(reply.error));
+		nbd_conn_deliver_inflight(nc, bp,
+		    nbd_error_to_errno(reply.error));
 		return;
 	}
 	/* TODO: see comment above soreceive in nbd_conn_recv_mbufs */
@@ -954,7 +946,7 @@ nbd_conn_recv(struct nbd_conn *nc)
 			}
 			error = nbd_conn_recv_mbufs(nc, len, &m);
 			if (__predict_false(error != 0)) {
-				nbd_inflight_deliver(bp, error);
+				/* On error, drain will requeue the request. */
 				return;
 			}
 			CTR3(KTR_NBD, "%s nc=%p cookie=%lu received read data",
@@ -994,7 +986,7 @@ nbd_conn_recv(struct nbd_conn *nc)
 	}
 	bp->bio_completed = bp->bio_length;
 	bp->bio_resid = 0;
-	nbd_inflight_deliver(bp, 0);
+	nbd_conn_deliver_inflight(nc, bp, 0);
 }
 
 static void
