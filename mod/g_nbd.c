@@ -960,13 +960,17 @@ nbd_conn_recv(struct nbd_conn *nc)
 		g_nbd_wakeup_senders(nc->nc_softc);
 		return;
 	}
+	if (__predict_false(reply.error == NBD_ESHUTDOWN)) {
+		G_NBD_LOGREQ(G_NBD_INFO, bp, "%s server is shutting down",
+		    __func__);
+		/* The request was not performed, so let it be retried. */
+		nbd_conn_degrade_state(nc, NBD_CONN_SOFT_DISCONNECTING);
+		nbd_conn_requeue_inflight(nc, bp);
+		return;
+	}
 	if (__predict_false(reply.error != 0)) {
 		G_NBD_LOGREQ(G_NBD_WARN, bp,
 		    "%s received reply with error (%d)", __func__, reply.error);
-		if (reply.error == NBD_ESHUTDOWN) {
-			nbd_conn_degrade_state(nc, NBD_CONN_SOFT_DISCONNECTING);
-			g_nbd_wakeup_senders(nc->nc_softc);
-		}
 		nbd_conn_deliver_inflight(nc, bp,
 		    nbd_error_to_errno(reply.error));
 		return;
