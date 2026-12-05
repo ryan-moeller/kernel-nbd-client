@@ -1839,6 +1839,10 @@ g_nbd_ctl_scale(struct gctl_req *req, struct g_class *mp)
 		return;
 	}
 	sx_xunlock(&sc->sc_conns_lock);
+	if (gctl_get_param(req, "nsockets", NULL) == NULL) {
+		gctl_error(req, "Connections changed during request, try again.");
+		return;
+	}
 	nsocketsp = gctl_get_paraml(req, "nsockets", sizeof(nsockets));
 	if (nsocketsp == NULL) {
 		gctl_error(req, "No 'nsockets' argument.");
