@@ -121,6 +121,7 @@ struct nbd_conn {
 	struct g_nbd_softc	*nc_softc;
 	struct socket		*nc_socket;
 	enum nbd_conn_state	nc_state;
+	bool			nc_client_disconnect;
 	uint64_t		nc_seq;
 	struct bio_queue	nc_inflight;
 	struct mtx		nc_inflight_mtx;
@@ -349,6 +350,15 @@ nbd_conn_state_str(enum nbd_conn_state state)
 	}
 }
 #endif
+
+static inline void
+nbd_conn_client_disconnect(struct nbd_conn *nc)
+{
+	sx_assert(&nc->nc_softc->sc_conns_lock, SA_XLOCKED);
+	if (atomic_cmpset_int(&nc->nc_state, NBD_CONN_CONNECTED,
+	    NBD_CONN_SOFT_DISCONNECTING))
+		nc->nc_client_disconnect = true;
+}
 
 /*
  * Degrade nc->nc_state if possible, locklessly.
@@ -1236,7 +1246,7 @@ nbd_conn_sender(void *arg)
 	struct g_nbd_softc *sc = nc->nc_softc;
 	struct socket *so = nc->nc_socket;
 	struct bio *bp;
-	bool notify;
+	bool client_disconnect;
 
 	CTR3(KTR_NBD, "%s sc=%p nc=%p", __func__, sc, nc);
 
@@ -1298,13 +1308,10 @@ nbd_conn_sender(void *arg)
 			nbd_conn_send(nc, bp);
 		}
 	}
-	if (atomic_load_int(&nc->nc_state) == NBD_CONN_SOFT_DISCONNECTING) {
+	if (atomic_load_int(&nc->nc_state) == NBD_CONN_SOFT_DISCONNECTING)
 		nbd_conn_soft_disconnect(nc);
-		notify = false;
-	} else {
+	else
 		soshutdown(so, SHUT_RDWR);
-		notify = true;
-	}
 	SOCK_RECVBUF_LOCK(so);
 	cv_signal(&nc->nc_receive_cv);
 	SOCK_RECVBUF_UNLOCK(so);
@@ -1312,7 +1319,10 @@ nbd_conn_sender(void *arg)
 	nbd_conn_drain_inflight(nc);
 	nbd_conn_close(nc);
 	/* Only notify of unintentional disconnects. */
-	if (notify)
+	sx_slock(&sc->sc_conns_lock);
+	client_disconnect = nc->nc_client_disconnect;
+	sx_sunlock(&sc->sc_conns_lock);
+	if (!client_disconnect)
 		g_nbd_notify_disconnected(sc);
 	g_nbd_remove_conn(sc, nc);
 	kthread_exit();
@@ -1861,7 +1871,7 @@ g_nbd_ctl_scale(struct gctl_req *req, struct g_class *mp)
 		int n = sc->sc_nactive;
 
 		SLIST_FOREACH(nc, &sc->sc_connections, nc_connections) {
-			nbd_conn_degrade_state(nc, NBD_CONN_SOFT_DISCONNECTING);
+			nbd_conn_client_disconnect(nc);
 			if (--n == nconns)
 				break;
 		}
@@ -1947,7 +1957,7 @@ g_nbd_destroy(struct g_nbd_softc *sc)
 	sx_xlock(&sc->sc_conns_lock);
 	sc->sc_nconns = 0;
 	SLIST_FOREACH(nc, &sc->sc_connections, nc_connections)
-		nbd_conn_degrade_state(nc, NBD_CONN_SOFT_DISCONNECTING);
+		nbd_conn_client_disconnect(nc);
 	g_nbd_wakeup_senders(sc);
 	while (sc->sc_nactive > 0)
 		sx_sleep(&sc->sc_nactive, &sc->sc_conns_lock, PRIBIO,
