@@ -112,6 +112,7 @@ struct g_nbd_softc;
 enum nbd_conn_state {
 	NBD_CONN_CONNECTED,
 	NBD_CONN_SOFT_DISCONNECTING,
+	NBD_CONN_SOFT_DRAINING,
 	NBD_CONN_HARD_DISCONNECTING,
 	NBD_CONN_CLOSED,
 };
@@ -340,6 +341,7 @@ nbd_conn_state_str(enum nbd_conn_state state)
 #define CASE_STR(c) case c: return (#c)
 	CASE_STR(NBD_CONN_CONNECTED);
 	CASE_STR(NBD_CONN_SOFT_DISCONNECTING);
+	CASE_STR(NBD_CONN_SOFT_DRAINING);
 	CASE_STR(NBD_CONN_HARD_DISCONNECTING);
 	CASE_STR(NBD_CONN_CLOSED);
 #undef CASE_STR
@@ -354,15 +356,20 @@ nbd_conn_state_str(enum nbd_conn_state state)
 static inline void
 nbd_conn_degrade_state(struct nbd_conn *nc, enum nbd_conn_state state)
 {
+	u_int old;
+
 	KASSERT(NBD_CONN_CONNECTED < state && state < NBD_CONN_CLOSED,
 	    ("tried degrading to an invalid state"));
 
 	CTR6(KTR_NBD, "%s nc=%p nc_state=%s (%d) -> state=%s (%d)",
 	    __func__, nc, nbd_conn_state_str(nc->nc_state), nc->nc_state,
 	    nbd_conn_state_str(state), state);
-	if (atomic_cmpset_int(&nc->nc_state, NBD_CONN_CONNECTED, state))
-		return;
-	atomic_cmpset_int(&nc->nc_state, NBD_CONN_SOFT_DISCONNECTING, state);
+	/* States only advance. */
+	old = atomic_load_int(&nc->nc_state);
+	while (old < state) {
+		if (atomic_fcmpset_int(&nc->nc_state, &old, state))
+			break;
+	}
 }
 
 static inline bool
@@ -727,7 +734,7 @@ nbd_conn_recv_ok(struct nbd_conn *nc)
 		    nbd_conn_state_str(nc->nc_state), nc->nc_state);
 		return (false);
 	}
-	if (__predict_false(state == NBD_CONN_SOFT_DISCONNECTING) &&
+	if (__predict_false(state == NBD_CONN_SOFT_DRAINING) &&
 	    TAILQ_EMPTY_ATOMIC(&nc->nc_inflight)) {
 		G_NBD_LOG(G_NBD_INFO, "soft disconnected");
 		CTR2(KTR_NBD, "%s nc=%p soft disconnect done", __func__, nc);
@@ -903,6 +910,14 @@ nbd_conn_recv_mbufs(struct nbd_conn *nc, size_t len, struct mbuf **mp)
 #define	VM_PAGE_TO_DMAP(pg)  (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(pg))
 #endif
 
+static inline void
+g_nbd_wakeup_senders(struct g_nbd_softc *sc)
+{
+	mtx_lock(&sc->sc_queue_mtx);
+	wakeup(&sc->sc_queue);
+	mtx_unlock(&sc->sc_queue_mtx);
+}
+
 static void
 nbd_conn_recv(struct nbd_conn *nc)
 {
@@ -932,13 +947,16 @@ nbd_conn_recv(struct nbd_conn *nc)
 		    "%s did not find inflight bio for cookie %lu", __func__,
 		    reply.cookie);
 		nbd_conn_degrade_state(nc, NBD_CONN_SOFT_DISCONNECTING);
+		g_nbd_wakeup_senders(nc->nc_softc);
 		return;
 	}
 	if (__predict_false(reply.error != 0)) {
 		G_NBD_LOGREQ(G_NBD_WARN, bp,
 		    "%s received reply with error (%d)", __func__, reply.error);
-		if (reply.error == NBD_ESHUTDOWN)
+		if (reply.error == NBD_ESHUTDOWN) {
 			nbd_conn_degrade_state(nc, NBD_CONN_SOFT_DISCONNECTING);
+			g_nbd_wakeup_senders(nc->nc_softc);
+		}
 		nbd_conn_deliver_inflight(nc, bp,
 		    nbd_error_to_errno(reply.error));
 		return;
@@ -1100,9 +1118,10 @@ nbd_conn_soft_disconnect(struct nbd_conn *nc)
 		goto error;
 	}
 	soshutdown(so, SHUT_WR);
+	nbd_conn_degrade_state(nc, NBD_CONN_SOFT_DRAINING);
 	return;
 error:
-	atomic_store_int(&nc->nc_state, NBD_CONN_HARD_DISCONNECTING);
+	nbd_conn_degrade_state(nc, NBD_CONN_HARD_DISCONNECTING);
 }
 
 static inline void
@@ -1210,14 +1229,6 @@ g_nbd_remove_conn(struct g_nbd_softc *sc, struct nbd_conn *nc)
 	g_free(nc);
 }
 
-static inline void
-g_nbd_wakeup_senders(struct g_nbd_softc *sc)
-{
-	mtx_lock(&sc->sc_queue_mtx);
-	wakeup(&sc->sc_queue);
-	mtx_unlock(&sc->sc_queue_mtx);
-}
-
 static void
 nbd_conn_sender(void *arg)
 {
@@ -1320,13 +1331,13 @@ nbd_conn_receiver(void *arg)
 	sched_prio(curthread, PSOCK); /* XXX: or PRIBIO? */
 	thread_unlock(curthread);
 
-	while (__predict_true(atomic_load_int(&nc->nc_state) ==
-	    NBD_CONN_CONNECTED))
+	while (__predict_true(atomic_load_int(&nc->nc_state) <
+	    NBD_CONN_SOFT_DRAINING))
 		nbd_conn_recv(nc);
-	while (atomic_load_int(&nc->nc_state) == NBD_CONN_SOFT_DISCONNECTING &&
+	while (atomic_load_int(&nc->nc_state) == NBD_CONN_SOFT_DRAINING &&
 	    !TAILQ_EMPTY_ATOMIC(&nc->nc_inflight))
 		nbd_conn_recv(nc);
-	atomic_store_int(&nc->nc_state, NBD_CONN_HARD_DISCONNECTING);
+	nbd_conn_degrade_state(nc, NBD_CONN_HARD_DISCONNECTING);
 	soshutdown(so, SHUT_WR);
 	SOCK_SENDBUF_LOCK(so);
 	cv_signal(&nc->nc_send_cv);
