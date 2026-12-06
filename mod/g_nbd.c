@@ -275,6 +275,8 @@ bio_queue_remove(struct bio_queue *queue, struct bio *bp)
 	TAILQ_REMOVE(queue, bp, bio_queue);
 }
 
+#define BIO_QUEUE_FOREACH(bp, queue)	TAILQ_FOREACH(bp, queue, bio_queue)
+
 static inline struct bio *
 bio_queue_takefirst(struct bio_queue *queue)
 {
@@ -290,6 +292,18 @@ static inline bool
 bio_queue_empty(struct bio_queue *queue)
 {
 	return (TAILQ_EMPTY(queue));
+}
+
+/* Not in FreeBSD 14. */
+#ifndef TAILQ_EMPTY_ATOMIC
+#define TAILQ_EMPTY_ATOMIC(head) \
+	(atomic_load_ptr(&(head)->tqh_first) == NULL)
+#endif
+
+static inline bool
+bio_queue_empty_atomic(struct bio_queue *queue)
+{
+	return (TAILQ_EMPTY_ATOMIC(queue));
 }
 
 /* q1 <- q2 + q1 */
@@ -727,12 +741,6 @@ nbd_error_to_errno(uint32_t error)
 	}
 }
 
-/* Not in releases yet. */
-#ifndef TAILQ_EMPTY_ATOMIC
-#define TAILQ_EMPTY_ATOMIC(head) \
-	(atomic_load_ptr(&(head)->tqh_first) == NULL)
-#endif
-
 static inline bool
 nbd_conn_recv_ok(struct nbd_conn *nc)
 {
@@ -745,7 +753,7 @@ nbd_conn_recv_ok(struct nbd_conn *nc)
 		return (false);
 	}
 	if (__predict_false(state == NBD_CONN_SOFT_DRAINING) &&
-	    TAILQ_EMPTY_ATOMIC(&nc->nc_inflight)) {
+	    bio_queue_empty_atomic(&nc->nc_inflight)) {
 		G_NBD_LOG(G_NBD_INFO, "soft disconnected");
 		CTR2(KTR_NBD, "%s nc=%p soft disconnect done", __func__, nc);
 		return (false);
@@ -772,7 +780,7 @@ nbd_conn_find_inflight(struct nbd_conn *nc, uint64_t cookie)
 
 	CTR3(KTR_NBD, "%s nc=%p cookie=%lu", __func__, nc, cookie);
 	mtx_lock(&nc->nc_inflight_mtx);
-	TAILQ_FOREACH(bp, &nc->nc_inflight, bio_queue) {
+	BIO_QUEUE_FOREACH(bp, &nc->nc_inflight) {
 		if (nbd_inflight_get_cookie(bp) == cookie)
 			break;
 	}
@@ -1048,7 +1056,7 @@ g_nbd_flush_wait(struct g_nbd_softc *sc)
 	SLIST_FOREACH(nc, &sc->sc_connections, nc_connections) {
 		mtx_lock(&nc->nc_inflight_mtx);
 restart:
-		TAILQ_FOREACH(bp, &nc->nc_inflight, bio_queue) {
+		BIO_QUEUE_FOREACH(bp, &nc->nc_inflight) {
 			switch (bp->bio_cmd) {
 			case BIO_DELETE:
 			case BIO_WRITE:
@@ -1168,7 +1176,7 @@ nbd_conn_drain_inflight(struct nbd_conn *nc)
 	 * left for this connection.
 	 */
 	mtx_lock(&nc->nc_inflight_mtx);
-	TAILQ_FOREACH(bp, &nc->nc_inflight, bio_queue) {
+	BIO_QUEUE_FOREACH(bp, &nc->nc_inflight) {
 		nbd_inflight_set_cookie(bp, QUEUE_COOKIE);
 		/*
 		 * FIXME: This is incorrect, yet necessary for now.
@@ -1349,7 +1357,7 @@ nbd_conn_receiver(void *arg)
 	    NBD_CONN_SOFT_DRAINING))
 		nbd_conn_recv(nc);
 	while (atomic_load_int(&nc->nc_state) == NBD_CONN_SOFT_DRAINING &&
-	    !TAILQ_EMPTY_ATOMIC(&nc->nc_inflight))
+	    !bio_queue_empty_atomic(&nc->nc_inflight))
 		nbd_conn_recv(nc);
 	nbd_conn_degrade_state(nc, NBD_CONN_HARD_DISCONNECTING);
 	soshutdown(so, SHUT_WR);
