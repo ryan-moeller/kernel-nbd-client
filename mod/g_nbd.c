@@ -124,6 +124,7 @@ struct nbd_conn {
 	bool			nc_client_disconnect;
 	uint64_t		nc_seq;
 	struct bio_queue	nc_inflight;
+	struct bio		*nc_sending;
 	struct mtx		nc_inflight_mtx;
 	struct cv		nc_send_cv;
 	struct cv		nc_receive_cv;
@@ -337,6 +338,7 @@ nbd_conn_enqueue_inflight(struct nbd_conn *nc, struct bio *bp)
 	nbd_inflight_set_cookie(bp, nc->nc_seq++);
 	mtx_lock(&nc->nc_inflight_mtx);
 	bio_queue_insert_tail(&nc->nc_inflight, bp);
+	nc->nc_sending = bp;
 	mtx_unlock(&nc->nc_inflight_mtx);
 	if (__predict_false(nc->nc_seq == QUEUE_COOKIE))
 		++nc->nc_seq;
@@ -836,10 +838,11 @@ nbd_conn_recv_ok(struct nbd_conn *nc)
 	return (true);
 }
 
-static struct bio *
-nbd_conn_find_inflight(struct nbd_conn *nc, uint64_t cookie)
+static int
+nbd_conn_find_inflight(struct nbd_conn *nc, uint64_t cookie, struct bio **bpp)
 {
 	struct bio *bp;
+	int error = 0;
 
 	CTR3(KTR_NBD, "%s nc=%p cookie=%lu", __func__, nc, cookie);
 	mtx_lock(&nc->nc_inflight_mtx);
@@ -847,8 +850,21 @@ nbd_conn_find_inflight(struct nbd_conn *nc, uint64_t cookie)
 		if (nbd_inflight_get_cookie(bp) == cookie)
 			break;
 	}
+	if (bp == NULL)
+		error = ENOENT;
+	else if (bp == nc->nc_sending)
+		error = EBUSY;
 	mtx_unlock(&nc->nc_inflight_mtx);
-	return (bp);
+	*bpp = bp;
+	return (error);
+}
+
+static inline void
+nbd_conn_clear_sending(struct nbd_conn *nc)
+{
+	mtx_lock(&nc->nc_inflight_mtx);
+	nc->nc_sending = NULL;
+	mtx_unlock(&nc->nc_inflight_mtx);
 }
 
 /* TODO: upstream something like this to FreeBSD? */
@@ -1022,13 +1038,19 @@ nbd_conn_recv(struct nbd_conn *nc)
 		return;
 	}
 	/* TODO: structured replies can have multiple replies per cookie */
-	bp = nbd_conn_find_inflight(nc, reply.cookie);
-	if (__predict_false(bp == NULL)) {
+	error = nbd_conn_find_inflight(nc, reply.cookie, &bp);
+	if (__predict_false(error == ENOENT)) {
 		G_NBD_LOG(G_NBD_ERROR,
 		    "%s did not find inflight bio for cookie %lu", __func__,
 		    reply.cookie);
 		nbd_conn_degrade_state(nc, NBD_CONN_SOFT_DISCONNECTING);
 		g_nbd_wakeup_senders(nc->nc_softc);
+		return;
+	}
+	if (__predict_false(error == EBUSY)) {
+		G_NBD_LOGREQ(G_NBD_ERROR, bp,
+		    "%s received reply before the request was sent", __func__);
+		nbd_conn_degrade_state(nc, NBD_CONN_HARD_DISCONNECTING);
 		return;
 	}
 	if (__predict_false(reply.error == NBD_ESHUTDOWN)) {
@@ -1310,6 +1332,7 @@ nbd_conn_sender(void *arg)
 		 */
 		nbd_conn_enqueue_inflight(nc, bp);
 		nbd_conn_send(nc, bp);
+		nbd_conn_clear_sending(nc);
 	}
 	if (atomic_load_int(&nc->nc_state) == NBD_CONN_SOFT_DISCONNECTING)
 		nbd_conn_soft_disconnect(nc);
