@@ -131,6 +131,15 @@ struct nbd_conn {
 	SLIST_ENTRY(nbd_conn)	nc_connections;
 };
 
+/*
+ * FIXME: Requests have no timeout, so a server that never replies to the
+ * request that set a barrier holds back the requests behind it forever.
+ */
+enum nbd_barrier {
+	NBD_BARRIER_NONE,
+	NBD_BARRIER_MODIFICATIONS,
+};
+
 struct g_nbd_softc {
 	const char	*sc_host;
 	const char	*sc_port;
@@ -157,8 +166,8 @@ struct g_nbd_softc {
 	u_int		sc_nconns;
 	u_int		sc_nactive;
 	struct sx	sc_conns_lock;
-	bool		sc_flushing;
-	struct sx	sc_flush_lock;
+	u_int		sc_nmodifying;
+	enum nbd_barrier	sc_barrier;
 };
 
 #define G_NBD_PROC_NAME "gnbd"
@@ -275,6 +284,12 @@ bio_queue_remove(struct bio_queue *queue, struct bio *bp)
 	TAILQ_REMOVE(queue, bp, bio_queue);
 }
 
+static inline struct bio *
+bio_queue_first(struct bio_queue *queue)
+{
+	return (TAILQ_FIRST(queue));
+}
+
 #define BIO_QUEUE_FOREACH(bp, queue)	TAILQ_FOREACH(bp, queue, bio_queue)
 
 static inline struct bio *
@@ -282,7 +297,7 @@ bio_queue_takefirst(struct bio_queue *queue)
 {
 	struct bio *bp;
 
-	bp = TAILQ_FIRST(queue);
+	bp = bio_queue_first(queue);
 	if (bp != NULL)
 		bio_queue_remove(queue, bp);
 	return (bp);
@@ -327,6 +342,59 @@ nbd_conn_enqueue_inflight(struct nbd_conn *nc, struct bio *bp)
 		++nc->nc_seq;
 }
 
+static inline bool
+bio_modifies(struct bio *bp)
+{
+	return (bp->bio_cmd == BIO_WRITE || bp->bio_cmd == BIO_DELETE);
+}
+
+/*
+ * A FLUSH only covers modifications that have completed, so it must wait for
+ * those taken before it, and later modifications must wait for it.  Nothing
+ * else needs to wait.
+ */
+static inline bool
+g_nbd_may_take(struct g_nbd_softc *sc, struct bio *bp)
+{
+	mtx_assert(&sc->sc_queue_mtx, MA_OWNED);
+	if (bp->bio_cmd == BIO_FLUSH)
+		return (sc->sc_barrier == NBD_BARRIER_NONE &&
+		    sc->sc_nmodifying == 0);
+	return (sc->sc_barrier == NBD_BARRIER_NONE || !bio_modifies(bp));
+}
+
+/* Account for a request taken from the queue. */
+static inline void
+g_nbd_acquire(struct g_nbd_softc *sc, struct bio *bp)
+{
+	mtx_assert(&sc->sc_queue_mtx, MA_OWNED);
+	if (bio_modifies(bp))
+		sc->sc_nmodifying++;
+	if (bp->bio_cmd == BIO_FLUSH)
+		sc->sc_barrier = NBD_BARRIER_MODIFICATIONS;
+}
+
+/* Account for an inflight request having completed or been requeued. */
+static inline void
+g_nbd_release(struct g_nbd_softc *sc, struct bio *bp)
+{
+	bool wake = false;
+
+	mtx_assert(&sc->sc_queue_mtx, MA_OWNED);
+	if (bio_modifies(bp)) {
+		MPASS(sc->sc_nmodifying > 0);
+		sc->sc_nmodifying--;
+		wake = sc->sc_nmodifying == 0;
+	}
+	if (bp->bio_cmd == BIO_FLUSH) {
+		sc->sc_barrier = NBD_BARRIER_NONE;
+		wake = true;
+	}
+	/* The request at the head may have been waiting for this one. */
+	if (wake && !bio_queue_empty(&sc->sc_queue))
+		wakeup(&sc->sc_queue);
+}
+
 static void
 nbd_conn_remove_inflight_specific(struct nbd_conn *nc, struct bio *bp)
 {
@@ -335,17 +403,6 @@ nbd_conn_remove_inflight_specific(struct nbd_conn *nc, struct bio *bp)
 	mtx_lock(&nc->nc_inflight_mtx);
 	bio_queue_remove(&nc->nc_inflight, bp);
 	mtx_unlock(&nc->nc_inflight_mtx);
-	/*
-	 * FIXME: This is incorrect, yet necessary for now.
-	 * Need a way to signal failure to the flush.
-	 */
-	if (__predict_false(atomic_load_bool(&nc->nc_softc->sc_flushing))) {
-		switch (bp->bio_cmd) {
-		case BIO_DELETE:
-		case BIO_WRITE:
-			wakeup_one(&bp->bio_driver1);
-		}
-	}
 }
 
 #ifdef KTR
@@ -581,7 +638,12 @@ nbd_write_mbufs(struct bio *bp, bool tls, size_t limit, size_t *offset)
 static inline void
 nbd_conn_deliver_inflight(struct nbd_conn *nc, struct bio *bp, int error)
 {
+	struct g_nbd_softc *sc = nc->nc_softc;
+
 	nbd_conn_remove_inflight_specific(nc, bp);
+	mtx_lock(&sc->sc_queue_mtx);
+	g_nbd_release(sc, bp);
+	mtx_unlock(&sc->sc_queue_mtx);
 	nbd_inflight_deliver(bp, error);
 }
 
@@ -594,6 +656,7 @@ nbd_conn_requeue_inflight(struct nbd_conn *nc, struct bio *bp)
 	nbd_inflight_set_cookie(bp, QUEUE_COOKIE);
 	mtx_lock(&sc->sc_queue_mtx);
 	bio_queue_insert_head(&sc->sc_queue, bp);
+	g_nbd_release(sc, bp);
 	mtx_unlock(&sc->sc_queue_mtx);
 	wakeup(&sc->sc_queue);
 }
@@ -1044,35 +1107,6 @@ nbd_conn_recv(struct nbd_conn *nc)
 	nbd_conn_deliver_inflight(nc, bp, 0);
 }
 
-static void
-g_nbd_flush_wait(struct g_nbd_softc *sc)
-{
-	struct nbd_conn *nc;
-	struct bio *bp;
-
-	CTR2(KTR_NBD, "%s sc=%p", __func__, sc);
-	sx_slock(&sc->sc_conns_lock);
-	atomic_store_bool(&sc->sc_flushing, true);
-	SLIST_FOREACH(nc, &sc->sc_connections, nc_connections) {
-		mtx_lock(&nc->nc_inflight_mtx);
-restart:
-		BIO_QUEUE_FOREACH(bp, &nc->nc_inflight) {
-			switch (bp->bio_cmd) {
-			case BIO_DELETE:
-			case BIO_WRITE:
-				mtx_sleep(&bp->bio_driver1,
-				    &nc->nc_inflight_mtx, PRIBIO, "gnbd:flush",
-				    0);
-				/* Have to start over, the lock was dropped. */
-				goto restart;
-			}
-		}
-		mtx_unlock(&nc->nc_inflight_mtx);
-	}
-	atomic_store_bool(&sc->sc_flushing, false);
-	sx_sunlock(&sc->sc_conns_lock);
-}
-
 static inline bool
 nbd_conn_soft_disconnect_ok(struct nbd_conn *nc)
 {
@@ -1167,41 +1201,22 @@ nbd_conn_drain_inflight(struct nbd_conn *nc)
 {
 	struct g_nbd_softc *sc = nc->nc_softc;
 	struct bio *bp;
-	bool first;
 
 	CTR2(KTR_NBD, "%s nc=%p", __func__, nc);
-	/*
-	 * Other connection threads may access this inflight queue to wait for
-	 * flush, so we still need to lock even though we are the only thread
-	 * left for this connection.
-	 */
 	mtx_lock(&nc->nc_inflight_mtx);
-	BIO_QUEUE_FOREACH(bp, &nc->nc_inflight) {
-		nbd_inflight_set_cookie(bp, QUEUE_COOKIE);
-		/*
-		 * FIXME: This is incorrect, yet necessary for now.
-		 * Need a way to reissue the flush in the correct position in
-		 * the queue.
-		 */
-		if (__predict_false(atomic_load_bool(&sc->sc_flushing))) {
-			switch (bp->bio_cmd) {
-			case BIO_DELETE:
-			case BIO_WRITE:
-				wakeup_one(&bp->bio_driver1);
-			}
-		}
-	}
 	if (!bio_queue_empty(&nc->nc_inflight)) {
 		/*
 		 * Put the bios back at the front of the queue so they can be
 		 * handled by another connection.
 		 */
 		mtx_lock(&sc->sc_queue_mtx);
-		first = bio_queue_empty(&sc->sc_queue);
+		BIO_QUEUE_FOREACH(bp, &nc->nc_inflight) {
+			nbd_inflight_set_cookie(bp, QUEUE_COOKIE);
+			g_nbd_release(sc, bp);
+		}
 		bio_queue_concat_front(&sc->sc_queue, &nc->nc_inflight);
 		mtx_unlock(&sc->sc_queue_mtx);
-		if (first)
-			wakeup(&sc->sc_queue);
+		wakeup(&sc->sc_queue);
 	}
 	mtx_unlock(&nc->nc_inflight_mtx);
 }
@@ -1280,45 +1295,21 @@ nbd_conn_sender(void *arg)
 			mtx_unlock(&sc->sc_queue_mtx);
 			break;
 		}
-		bp = bio_queue_takefirst(&sc->sc_queue);
-		if (bp == NULL) {
+		bp = bio_queue_first(&sc->sc_queue);
+		if (bp == NULL || !g_nbd_may_take(sc, bp)) {
 			mtx_sleep(&sc->sc_queue, &sc->sc_queue_mtx,
 			    PRIBIO | PDROP, "gnbd:queue", 0);
 			continue;
 		}
+		bio_queue_remove(&sc->sc_queue, bp);
+		g_nbd_acquire(sc, bp);
 		mtx_unlock(&sc->sc_queue_mtx);
-		if (bp->bio_cmd == BIO_FLUSH && sc->sc_nconns > 1) {
-			/*
-			 *  We take the lock exclusively here to ensure the FLUSH
-			 *  is sent before subsequent bios by preventing
-			 *  concurrent sends.
-			 */
-			sx_xlock(&sc->sc_flush_lock);
-			g_nbd_flush_wait(sc);
-			/*
-			 * Put the bio in the inflight queue before sending the
-			 * request to avoid racing with the receiver thread.
-			 */
-			nbd_conn_enqueue_inflight(nc, bp);
-			nbd_conn_send(nc, bp);
-			sx_xunlock(&sc->sc_flush_lock);
-		} else {
-			/*
-			 * Put the bio in the inflight queue before sending the
-			 * request to avoid racing with the receiver thread.
-			 */
-			if (sc->sc_nconns > 1) {
-				/*
-				 *  We share the lock here to allow concurrency
-				 *  across the connections.
-				 */
-				sx_slock(&sc->sc_flush_lock);
-				nbd_conn_enqueue_inflight(nc, bp);
-				sx_sunlock(&sc->sc_flush_lock);
-			} else
-				nbd_conn_enqueue_inflight(nc, bp);
-			nbd_conn_send(nc, bp);
-		}
+		/*
+		 * Put the bio in the inflight queue before sending the
+		 * request to avoid racing with the receiver thread.
+		 */
+		nbd_conn_enqueue_inflight(nc, bp);
+		nbd_conn_send(nc, bp);
 	}
 	if (atomic_load_int(&nc->nc_state) == NBD_CONN_SOFT_DISCONNECTING)
 		nbd_conn_soft_disconnect(nc);
@@ -1795,7 +1786,6 @@ g_nbd_ctl_connect(struct gctl_req *req, struct g_class *mp)
 	mtx_init(&sc->sc_queue_mtx, "gnbd:queue", NULL, MTX_DEF);
 	SLIST_INIT(&sc->sc_connections);
 	sx_init(&sc->sc_conns_lock, "gnbd:connections");
-	sx_init(&sc->sc_flush_lock, "gnbd:flush");
 	gp->softc = sc;
 	pp = g_new_providerf(gp, "%s", gp->name);
 	pp->flags |= G_PF_DIRECT_SEND | G_PF_DIRECT_RECEIVE |
@@ -1935,12 +1925,13 @@ g_nbd_free(struct g_nbd_softc *sc)
 	KASSERT(sc->sc_nactive == 0, ("tried to free with connections"));
 	KASSERT(bio_queue_empty(&sc->sc_queue),
 	    ("tried to free with bios in queue"));
+	KASSERT(sc->sc_nmodifying == 0,
+	    ("tried to free with inflight modifications"));
 	g_topology_assert();
 
 	CTR2(KTR_NBD, "%s sc=%p", __func__, sc);
 	g_wither_geom(sc->sc_geom, ENXIO);
 	free_unr(g_nbd_unit, sc->sc_unit);
-	sx_destroy(&sc->sc_flush_lock);
 	sx_destroy(&sc->sc_conns_lock);
 	mtx_destroy(&sc->sc_queue_mtx);
 	g_free(__DECONST(char *, sc->sc_description));
