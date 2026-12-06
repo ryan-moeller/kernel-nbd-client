@@ -1478,28 +1478,33 @@ g_nbd_ctl_steal_sockets(struct gctl_req *req, int nsockets)
 		fp->f_ops = &badfileops;
 		fp->f_data = NULL;
 		fdrop(fp, td);
-		/*
-		 * Set the buffer reservations while we have the socket handy.
-		 *
-		 * XXX: UNIX domain sockets will stall if our buffers are bigger
-		 * than the server's, so we have to keep the defaults.
-		 */
-		if (so->so_proto->pr_domain->dom_family != AF_LOCAL) {
-			error = soreserve(so, sendspace, recvspace);
-			if (error != 0) {
-				PROC_UNLOCK(td->td_proc);
-				for (int j = 0; j < i; j++)
-					soclose(sockets[j]);
-				g_free(sockets);
-				gctl_error(req, "soreserve failed (%d)", error);
-				return (NULL);
-			}
-			so->so_snd.sb_flags |= SB_AUTOSIZE;
-			so->so_rcv.sb_flags |= SB_AUTOSIZE;
-		}
 		sockets[i] = so;
 	}
 	PROC_UNLOCK(td->td_proc);
+	/*
+	 * Set the buffer reservations while we have the sockets handy.  The
+	 * process lock must not be held: freeing sent mbufs can complete a
+	 * write under the socket buffer lock, and AIO takes the process lock
+	 * after its own, which completion acquires.
+	 *
+	 * XXX: UNIX domain sockets will stall if our buffers are bigger
+	 * than the server's, so we have to keep the defaults.
+	 */
+	for (int i = 0; i < nsockets; i++) {
+		so = sockets[i];
+		if (so->so_proto->pr_domain->dom_family == AF_LOCAL)
+			continue;
+		error = soreserve(so, sendspace, recvspace);
+		if (error != 0) {
+			for (int j = 0; j < nsockets; j++)
+				soclose(sockets[j]);
+			g_free(sockets);
+			gctl_error(req, "soreserve failed (%d)", error);
+			return (NULL);
+		}
+		so->so_snd.sb_flags |= SB_AUTOSIZE;
+		so->so_rcv.sb_flags |= SB_AUTOSIZE;
+	}
 	return (sockets);
 }
 
