@@ -346,6 +346,14 @@ nbd_conn_enqueue_inflight(struct nbd_conn *nc, struct bio *bp)
 		++nc->nc_seq;
 }
 
+static inline void
+nbd_conn_clear_sending(struct nbd_conn *nc)
+{
+	mtx_lock(&nc->nc_inflight_mtx);
+	nc->nc_sending = NULL;
+	mtx_unlock(&nc->nc_inflight_mtx);
+}
+
 static inline bool
 bio_is_ordered(struct bio *bp)
 {
@@ -787,6 +795,9 @@ nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 			so->so_snd.sb_lowat = so->so_snd.sb_hiwat + 1;
 		}
 		SOCK_SENDBUF_UNLOCK(so);
+		/* Once any of it is sent, the server may reply. */
+		if (prev_offset == 0)
+			nbd_conn_clear_sending(nc);
 		error = sosend(so, NULL, NULL, m, NULL, MSG_DONTWAIT, NULL);
 		if (__predict_false(error != 0)) {
 			G_NBD_LOGREQ(G_NBD_ERROR, bp, "%s sosend failed (%d)",
@@ -882,14 +893,6 @@ nbd_conn_find_inflight(struct nbd_conn *nc, uint64_t cookie, struct bio **bpp)
 	mtx_unlock(&nc->nc_inflight_mtx);
 	*bpp = bp;
 	return (error);
-}
-
-static inline void
-nbd_conn_clear_sending(struct nbd_conn *nc)
-{
-	mtx_lock(&nc->nc_inflight_mtx);
-	nc->nc_sending = NULL;
-	mtx_unlock(&nc->nc_inflight_mtx);
 }
 
 /* TODO: upstream something like this to FreeBSD? */
@@ -1355,9 +1358,12 @@ nbd_conn_sender(void *arg)
 		 * Put the bio in the inflight queue before sending the
 		 * request to avoid racing with the receiver thread.
 		 */
+		nbd_inflight_acquire(bp);
 		nbd_conn_enqueue_inflight(nc, bp);
 		nbd_conn_send(nc, bp);
 		nbd_conn_clear_sending(nc);
+		/* The receiver may have completed it while we were sending. */
+		nbd_inflight_deliver(bp, 0);
 	}
 	if (atomic_load_int(&nc->nc_state) == NBD_CONN_SOFT_DISCONNECTING)
 		nbd_conn_soft_disconnect(nc);
