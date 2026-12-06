@@ -1443,6 +1443,7 @@ g_nbd_ctl_steal_sockets(struct gctl_req *req, int nsockets)
 	sockets = g_malloc(sizeof(*sockets) * nsockets, M_WAITOK);
 	td = tdfind(*tidp, -1);
 	if (td == NULL) {
+		g_free(sockets);
 		gctl_error(req, "Invalid 'thread' argument.");
 		return (NULL);
 	}
