@@ -139,6 +139,7 @@ struct nbd_conn {
 enum nbd_barrier {
 	NBD_BARRIER_NONE,
 	NBD_BARRIER_MODIFICATIONS,
+	NBD_BARRIER_ALL,
 };
 
 struct g_nbd_softc {
@@ -167,6 +168,7 @@ struct g_nbd_softc {
 	u_int		sc_nconns;
 	u_int		sc_nactive;
 	struct sx	sc_conns_lock;
+	u_int		sc_ninflight;
 	u_int		sc_nmodifying;
 	enum nbd_barrier	sc_barrier;
 };
@@ -345,23 +347,37 @@ nbd_conn_enqueue_inflight(struct nbd_conn *nc, struct bio *bp)
 }
 
 static inline bool
+bio_is_ordered(struct bio *bp)
+{
+	return ((bp->bio_flags & BIO_ORDERED) != 0);
+}
+
+static inline bool
 bio_modifies(struct bio *bp)
 {
 	return (bp->bio_cmd == BIO_WRITE || bp->bio_cmd == BIO_DELETE);
 }
 
 /*
- * A FLUSH only covers modifications that have completed, so it must wait for
- * those taken before it, and later modifications must wait for it.  Nothing
- * else needs to wait.
+ * An ordered request must wait for all earlier ones to complete, and all later
+ * ones must wait for it.  A FLUSH only covers modifications that have
+ * completed, so an ordered FLUSH need not wait for reads and later reads need
+ * not wait for it, and an unflagged FLUSH only waits for an ordered request
+ * that is in progress.
  */
 static inline bool
 g_nbd_may_take(struct g_nbd_softc *sc, struct bio *bp)
 {
 	mtx_assert(&sc->sc_queue_mtx, MA_OWNED);
-	if (bp->bio_cmd == BIO_FLUSH)
-		return (sc->sc_barrier == NBD_BARRIER_NONE &&
-		    sc->sc_nmodifying == 0);
+	if (sc->sc_barrier == NBD_BARRIER_ALL)
+		return (false);
+	if (bio_is_ordered(bp)) {
+		if (sc->sc_barrier != NBD_BARRIER_NONE)
+			return (false);
+		if (bp->bio_cmd == BIO_FLUSH)
+			return (sc->sc_nmodifying == 0);
+		return (sc->sc_ninflight == 0);
+	}
 	return (sc->sc_barrier == NBD_BARRIER_NONE || !bio_modifies(bp));
 }
 
@@ -370,25 +386,34 @@ static inline void
 g_nbd_acquire(struct g_nbd_softc *sc, struct bio *bp)
 {
 	mtx_assert(&sc->sc_queue_mtx, MA_OWNED);
+	sc->sc_ninflight++;
 	if (bio_modifies(bp))
 		sc->sc_nmodifying++;
-	if (bp->bio_cmd == BIO_FLUSH)
-		sc->sc_barrier = NBD_BARRIER_MODIFICATIONS;
+	if (bio_is_ordered(bp)) {
+		if (bp->bio_cmd == BIO_FLUSH)
+			sc->sc_barrier = NBD_BARRIER_MODIFICATIONS;
+		else
+			sc->sc_barrier = NBD_BARRIER_ALL;
+	}
 }
 
 /* Account for an inflight request having completed or been requeued. */
 static inline void
 g_nbd_release(struct g_nbd_softc *sc, struct bio *bp)
 {
-	bool wake = false;
+	bool wake;
 
 	mtx_assert(&sc->sc_queue_mtx, MA_OWNED);
+	MPASS(sc->sc_ninflight > 0);
+	sc->sc_ninflight--;
+	wake = sc->sc_ninflight == 0;
 	if (bio_modifies(bp)) {
 		MPASS(sc->sc_nmodifying > 0);
 		sc->sc_nmodifying--;
-		wake = sc->sc_nmodifying == 0;
+		if (sc->sc_nmodifying == 0)
+			wake = true;
 	}
-	if (bp->bio_cmd == BIO_FLUSH) {
+	if (bio_is_ordered(bp)) {
 		sc->sc_barrier = NBD_BARRIER_NONE;
 		wake = true;
 	}
@@ -1948,8 +1973,8 @@ g_nbd_free(struct g_nbd_softc *sc)
 	KASSERT(sc->sc_nactive == 0, ("tried to free with connections"));
 	KASSERT(bio_queue_empty(&sc->sc_queue),
 	    ("tried to free with bios in queue"));
-	KASSERT(sc->sc_nmodifying == 0,
-	    ("tried to free with inflight modifications"));
+	KASSERT(sc->sc_ninflight == 0 && sc->sc_nmodifying == 0,
+	    ("tried to free with inflight bios"));
 	g_topology_assert();
 
 	CTR2(KTR_NBD, "%s sc=%p", __func__, sc);
