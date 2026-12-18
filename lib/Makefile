@@ -11,7 +11,7 @@ SHLIBDIR=${GEOM_CLASS_DIR}
 SHLIB_NAME?=geom_${GEOM_CLASS}.so
 MAN=	g${GEOM_CLASS}.8
 SRCS+=	geom_${GEOM_CLASS}.c subr.c
-CFLAGS+=-I${SRCTOP}/sbin/geom -I../mod
+CFLAGS+=-I${SRCTOP}/sbin/geom -I${.CURDIR}/../mod
 #.if ${MK_OPENSSL} != "no"
 LIBEVENT_SAMPLES=${SRCTOP}/contrib/libevent/sample
 .PATH: ${LIBEVENT_SAMPLES}
