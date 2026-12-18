@@ -696,6 +696,16 @@ nbd_conn_requeue_inflight(struct nbd_conn *nc, struct bio *bp)
 	wakeup(&sc->sc_queue);
 }
 
+static inline int
+nbd_sosend(struct socket *so, struct mbuf *m, int flags)
+{
+#if __FreeBSD_version > 1600032
+	return (sosend(so, NULL, m, NULL, flags, NULL));
+#else
+	return (sosend(so, NULL, NULL, m, NULL, flags, NULL));
+#endif
+}
+
 static void
 nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 {
@@ -798,7 +808,7 @@ nbd_conn_send(struct nbd_conn *nc, struct bio *bp)
 		/* Once any of it is sent, the server may reply. */
 		if (prev_offset == 0)
 			nbd_conn_clear_sending(nc);
-		error = sosend(so, NULL, NULL, m, NULL, MSG_DONTWAIT, NULL);
+		error = nbd_sosend(so, m, MSG_DONTWAIT);
 		if (__predict_false(error != 0)) {
 			G_NBD_LOGREQ(G_NBD_ERROR, bp, "%s sosend failed (%d)",
 			    __func__, error);
@@ -1217,7 +1227,7 @@ nbd_conn_soft_disconnect(struct nbd_conn *nc)
 		so->so_snd.sb_lowat = so->so_snd.sb_hiwat + 1;
 	}
 	SOCK_SENDBUF_UNLOCK(so);
-	error = sosend(so, NULL, NULL, m, NULL, MSG_DONTWAIT, NULL);
+	error = nbd_sosend(so, m, MSG_DONTWAIT);
 	if (error != 0) {
 		G_NBD_LOG(G_NBD_ERROR, "%s sosend failed (%d)", __func__,
 		    error);
